@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>US Rat Complaint Map — consolidated 311 data</title>
+<style>
+  :root{--bg:#0d1117;--panel:#151b24;--line:#232c3a;--txt:#e8eef7;--dim:#8b9bb0;--nyc:#4da3ff;--chi:#ff9d4d}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--txt);font:15px/1.5 ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,Arial}
+  .wrap{max-width:1180px;margin:0 auto;padding:28px 18px 70px}
+  h1{margin:0 0 6px;font-size:clamp(24px,4vw,36px);letter-spacing:-.02em}
+  .sub{color:var(--dim);max-width:80ch;margin-bottom:18px}
+  .stats{display:flex;gap:12px;flex-wrap:wrap;margin:16px 0 22px}
+  .stat{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px 16px;min-width:150px}
+  .stat b{display:block;font-size:24px}
+  .stat span{font-size:12px;color:var(--dim);text-transform:uppercase;letter-spacing:.06em}
+  .panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px;margin-bottom:16px}
+  .controls{display:flex;gap:16px;flex-wrap:wrap;align-items:flex-end}
+  .ctl{display:flex;flex-direction:column;gap:6px}
+  .ctl label{font-size:12px;color:var(--dim);text-transform:uppercase;letter-spacing:.06em}
+  input[type=date],select,button{background:#0f141c;color:var(--txt);border:1px solid var(--line);border-radius:9px;padding:8px 10px;font:inherit}
+  button{cursor:pointer}
+  button:hover{border-color:#3a4a63}
+  .cities{display:flex;gap:14px;flex-wrap:wrap;font-size:14px}
+  .cities label{display:flex;align-items:center;gap:6px;cursor:pointer}
+  .swatch{width:10px;height:10px;border-radius:3px;display:inline-block}
+  #map{width:100%;height:520px;display:block;background:#0a0f16;border-radius:10px}
+  .legend{display:flex;gap:18px;font-size:12px;color:var(--dim);margin-top:10px;flex-wrap:wrap}
+  table{width:100%;border-collapse:collapse;font-size:13px;margin-top:6px}
+  th,td{text-align:left;padding:7px 8px;border-bottom:1px solid var(--line)}
+  th{color:var(--dim);font-size:11px;text-transform:uppercase;letter-spacing:.06em}
+  .note{color:var(--dim);font-size:12.5px;margin-top:10px}
+  a{color:var(--nyc)}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>US Rat Complaint Map</h1>
+  <p class="sub">311 rodent complaints, pulled live from municipal open-data APIs and consolidated into one schema:
+  date, coordinates, complaint type, and the original city classification. Filter by city and date range, then export the selection as CSV.</p>
+
+  <div class="stats" id="stats"></div>
+
+  <div class="panel">
+    <div class="controls">
+      <div class="ctl">
+        <label>Cities</label>
+        <div class="cities" id="cityFilter"></div>
+      </div>
+      <div class="ctl"><label>From</label><input type="date" id="from"></div>
+      <div class="ctl"><label>To</label><input type="date" id="to"></div>
+      <div class="ctl"><label>&nbsp;</label><button id="reset">Reset</button></div>
+      <div class="ctl"><label>&nbsp;</label><button id="csv">Download CSV</button></div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <svg id="map" viewBox="0 0 900 520" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Map of rat complaints"></svg>
+    <div class="legend" id="legend"></div>
+    <p class="note">Points are projected in plain lat/lon (equirectangular) — no map tiles, so the page works entirely offline.
+    Chicago records are geocoded to ZIP centroids (shown with lower opacity), New York records carry exact coordinates from the city feed.</p>
+  </div>
+
+  <div class="panel">
+    <h2 style="font-size:18px;margin:0 0 8px">Complaints per month</h2>
+    <svg id="bars" viewBox="0 0 900 160" width="100%" height="160"></svg>
+  </div>
+
+  <div class="panel">
+    <h2 style="font-size:18px;margin:0 0 8px">Latest records in selection</h2>
+    <table><thead><tr><th>Date</th><th>City</th><th>Type</th><th>Lat</th><th>Lon</th><th>Source</th></tr></thead><tbody id="rows"></tbody></table>
+  </div>
+
+  <footer class="note">Data: NYC OpenData (erm2-nwe9), Chicago OpenData (v6vf-nfxy). Geocoding: zippopotam.us. Schema is city-agnostic so more feeds can be added without changing the UI.</footer>
+</div>
+
+<script>
+const CITY_META = {
+  nyc: { name: 'New York, NY', color: '#4da3ff' },
+  chi: { name: 'Chicago, IL', color: '#ff9d4d' },
+};
+
+let DATA = [];
+const state = { cities: new Set(Object.keys(CITY_META)), from: '', to: '' };
+
+const $ = (id) => document.getElementById(id);
+
+function fmtDate(d) { return d; }
+
+function filtered() {
+  return DATA.filter((r) => {
+    if (!state.cities.has(r.c)) return false;
+    if (state.from && r.d && r.d < state.from) return false;
+    if (state.to && r.d && r.d > state.to) return false;
+    return true;
+  });
+}
+
+function drawStats(rows) {
+  const withGeo = rows.filter((r) => r.lat !== null).length;
+  const cities = new Set(rows.map((r) => r.c)).size;
+  const dates = rows.map((r) => r.d).filter(Boolean).sort();
+  $('stats').innerHTML = [
+    ['Records', rows.length.toLocaleString()],
+    ['With coordinates', withGeo.toLocaleString()],
+    ['Cities', cities],
+    ['Range', dates.length ? dates[0] + ' → ' + dates[dates.length - 1] : '—'],
+  ].map(([k, v]) => `<div class="stat"><b>${v}</b><span>${k}</span></div>`).join('');
+}
+
+function drawMap(rows) {
+  const svg = $('map');
+  const W = 900, H = 520, pad = 24;
+  const pts = rows.filter((r) => r.lat !== null);
+  if (!pts.length) { svg.innerHTML = '<text x="450" y="260" fill="#5c6b80" text-anchor="middle">no geolocated records in selection</text>'; return; }
+  const latMin = Math.min(...pts.map((p) => p.lat)), latMax = Math.max(...pts.map((p) => p.lat));
+  const lonMin = Math.min(...pts.map((p) => p.lon)), lonMax = Math.max(...pts.map((p) => p.lon));
+  const spanLat = Math.max(latMax - latMin, 0.05), spanLon = Math.max(lonMax - lonMin, 0.05);
+  const sx = (W - pad * 2) / spanLon, sy = (H - pad * 2) / spanLat;
+  const s = Math.min(sx, sy);
+  const ox = (W - spanLon * s) / 2, oy = (H - spanLat * s) / 2;
+
+  let out = '<rect width="900" height="520" fill="#0a0f16"/>';
+  // graticule
+  for (let i = 1; i < 8; i++) out += `<line x1="${(W / 8) * i}" y1="0" x2="${(W / 8) * i}" y2="${H}" stroke="#131c28"/>`;
+  for (let i = 1; i < 5; i++) out += `<line x1="0" y1="${(H / 5) * i}" x2="${W}" y2="${(H / 5) * i}" stroke="#131c28"/>`;
+
+  const groups = {};
+  for (const p of pts) {
+    const meta = CITY_META[p.c];
+    if (!meta) continue;
+    const x = ox + (p.lon - lonMin) * s;
+    const y = oy + (latMax - p.lat) * s;
+    groups[p.c] = groups[p.c] || [];
+    groups[p.c].push(`<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="2.0" fill="${meta.color}" fill-opacity="${p.approx ? 0.35 : 0.75}"/>`);
+  }
+  for (const k of Object.keys(groups)) out += `<g>${groups[k].join('')}</g>`;
+  out += `<text x="${pad}" y="${H - 8}" fill="#5c6b80" font-size="11">lat ${latMin.toFixed(2)}–${latMax.toFixed(2)} · lon ${lonMin.toFixed(2)}–${lonMax.toFixed(2)}</text>`;
+  svg.innerHTML = out;
+}
+
+function drawBars(rows) {
+  const byMonth = {};
+  for (const r of rows) {
+    if (!r.d) continue;
+    const m = r.d.slice(0, 7);
+    byMonth[m] = (byMonth[m] || 0) + 1;
+  }
+  const keys = Object.keys(byMonth).sort().slice(-24);
+  const svg = $('bars');
+  if (!keys.length) { svg.innerHTML = ''; return; }
+  const W = 900, H = 160, padB = 22, padT = 8;
+  const max = Math.max(...keys.map((k) => byMonth[k]));
+  const bw = (W - 40) / keys.length;
+  let out = '';
+  keys.forEach((k, i) => {
+    const h = ((H - padB - padT) * byMonth[k]) / max;
+    const x = 20 + i * bw;
+    out += `<rect x="${x + 1}" y="${H - padB - h}" width="${Math.max(2, bw - 3)}" height="${h}" rx="2" fill="#3d6fa8"/>`;
+    if (i % 3 === 0) out += `<text x="${x + bw / 2}" y="${H - 6}" fill="#5c6b80" font-size="10" text-anchor="middle">${k.slice(2)}</text>`;
+  });
+  out += `<text x="20" y="14" fill="#8b9bb0" font-size="11">max ${max}/month</text>`;
+  svg.innerHTML = out;
+}
+
+function drawTable(rows) {
+  const top = [...rows].sort((a, b) => (b.d || '').localeCompare(a.d || '')).slice(0, 25);
+  $('rows').innerHTML = top.map((r) => `<tr><td>${r.d || '—'}</td><td>${CITY_META[r.c]?.name || r.c}</td><td>${(r.t || '').slice(0, 40)}</td><td>${r.lat ?? '—'}</td><td>${r.lon ?? '—'}</td><td>${r.c.toUpperCase()}</td></tr>`).join('');
+}
+
+function render() {
+  const rows = filtered();
+  drawStats(rows);
+  drawMap(rows);
+  drawBars(rows);
+  drawTable(rows);
+}
+
+function toCSV(rows) {
+  const head = ['complaint_date', 'city', 'latitude', 'longitude', 'complaint_type', 'source', 'geocode_accuracy'];
+  const lines = [head.join(',')];
+  for (const r of rows) {
+    const cells = [
+      r.d || '', CITY_META[r.c]?.name || r.c, r.lat ?? '', r.lon ?? '',
+      '"' + String(r.t || '').replace(/"/g, '""') + '"', r.c, r.approx ? 'zip-centroid' : 'exact',
+    ];
+    lines.push(cells.join(','));
+  }
+  return lines.join('\n');
+}
+
+function init() {
+  $('cityFilter').innerHTML = Object.entries(CITY_META).map(([k, m]) =>
+    `<label><input type="checkbox" data-city="${k}" checked><span class="swatch" style="background:${m.color}"></span>${m.name}</label>`
+  ).join('');
+  $('cityFilter').addEventListener('change', (e) => {
+    const k = e.target.dataset.city;
+    if (!k) return;
+    e.target.checked ? state.cities.add(k) : state.cities.delete(k);
+    render();
+  });
+  $('from').addEventListener('change', (e) => { state.from = e.target.value; render(); });
+  $('to').addEventListener('change', (e) => { state.to = e.target.value; render(); });
+  $('reset').addEventListener('click', () => {
+    state.cities = new Set(Object.keys(CITY_META));
+    state.from = ''; state.to = '';
+    $('from').value = ''; $('to').value = '';
+    document.querySelectorAll('#cityFilter input').forEach((i) => (i.checked = true));
+    render();
+  });
+  $('csv').addEventListener('click', () => {
+    const csv = toCSV(filtered());
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'rat-complaints.csv';
+    a.click();
+  });
+
+  fetch('data.json').then((r) => r.json()).then((d) => {
+    DATA = d.rows || [];
+    $('legend').innerHTML = Object.entries(CITY_META).map(([k, m]) =>
+      `<span><span class="swatch" style="background:${m.color}"></span>${m.name}</span>`
+    ).join('') + '<span>bright = exact coords · faint = ZIP centroid</span>';
+    render();
+  }).catch((e) => {
+    document.querySelector('.sub').textContent = 'data.json failed to load: ' + e.message;
+  });
+}
+init();
+</script>
+</body>
+</html>
